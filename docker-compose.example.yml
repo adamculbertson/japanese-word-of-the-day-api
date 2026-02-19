@@ -10,6 +10,8 @@ services:
     networks:
       - web
     volumes:
+      - './data:/data'
+      - './cache:/cache'
       - '/etc/localtime:/etc/localtime:ro'
     restart: unless-stopped
 

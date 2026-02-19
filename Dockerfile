@@ -17,4 +17,4 @@ ENV PYTHONUNBUFFERED=1
 USER server
 EXPOSE 8080
 
-ENTRYPOINT ["python", "main.py", "--data-dir", "/data", "--cache-dir", "/cache"]
+ENTRYPOINT ["python", "main.py", "--data-dir", "/data", "--cache-dir", "/cache", "--auto-create-token"]

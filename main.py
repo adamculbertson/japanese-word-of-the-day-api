@@ -248,6 +248,7 @@ def main():
     parser.add_argument("--port", type=int, default=8080, help="Override the default port number")
     parser.add_argument("--ip", type=str, default="0.0.0.0", help="Override the default IP address to bind to")
     parser.add_argument("--new-token", action="store_true", help="Create a new token")
+    parser.add_argument("--auto-create-token", action="store_true", help="Auto create a new token if one does not exist")
 
     args = parser.parse_args()
 
@@ -256,6 +257,13 @@ def main():
     api = APIv1(app, paths=paths, level=args.level)
 
     if not args.new_token:
+        # Determine if the auto create token parameter was passed
+        if args.auto_create_token:
+            # Only generate a token if there are no tokens present
+            if not api.tokens:
+                token = api.create_token()
+                logger.error(f"AUTO GENERATED TOKEN: {token}") # Not really an error, but it is intended to attract attention
+
         uvicorn.run(app, host=args.ip, port=args.port)
     else:
         token = api.create_token()
