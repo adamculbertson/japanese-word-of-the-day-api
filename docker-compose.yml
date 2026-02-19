@@ -1,0 +1,18 @@
+# Example docker-compose file
+services:
+  japanese-wotd:
+    container_name: japanese-wotd
+    build: .
+    environment:
+      LOG_LEVEL: 'INFO'
+    labels:
+      - 'com.centurylinklabs.watchtower.enable=false'
+    networks:
+      - web
+    volumes:
+      - '/etc/localtime:/etc/localtime:ro'
+    restart: unless-stopped
+
+networks:
+  web:
+    external: true
