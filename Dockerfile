@@ -4,7 +4,7 @@ WORKDIR /app
 # Install dependencies first (better for layer caching)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY japanese.py main.py ./
+COPY . ./
 
 # Create a non-root user and set up XDG-compliant directories
 RUN useradd -r -u 1001 server && \
