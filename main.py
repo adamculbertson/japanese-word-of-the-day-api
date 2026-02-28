@@ -4,10 +4,12 @@ import sys
 import json
 import random
 import secrets
+import copy
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, Request, Response
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, Request, Response, Query
 from fastapi.security import OAuth2PasswordBearer
 from uvicorn.logging import DefaultFormatter
 
@@ -20,7 +22,7 @@ import japanese
 /word/wotd/incorrect - PUT/GET (GET will request all correct words; PUT marks the current word as correct)
 """
 
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+LOG_LEVEL = os.getenv("LOG_LEVEL", "DEBUG")
 
 # Create a handler that writes to stderr
 ch = logging.StreamHandler(sys.stderr)
@@ -45,18 +47,25 @@ class AppPaths:
     correct_list: str
     incorrect_list: str
     token_list: str
+    source_dir: str
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
-def setup_paths(cache_root=None, data_root=None) -> AppPaths:
+def get_sources(path: str) -> list[str]:
+    resolved = Path(path).resolve()
+    return list({p.stem for p in resolved.glob("*.json") if p.is_file()})
+
+def setup_paths(cache_root=None, data_root=None, source_dir=None) -> AppPaths:
     home = os.getenv("XDG_DATA_HOME") or os.path.expanduser("~")
 
     # Use provided overrides or fall back to standard XDG paths
     final_cache_dir = cache_root or os.path.join(home, ".cache", "japanese-wotd")
     final_data_dir = data_root or os.path.join(home, ".local", "share", "japanese-wotd")
+    final_source_dir = source_dir or os.path.join(os.path.dirname(__file__), "sources")
 
     os.makedirs(final_cache_dir, exist_ok=True)
     os.makedirs(final_data_dir, exist_ok=True)
+    os.makedirs(final_source_dir, exist_ok=True)
 
     return AppPaths(
         cache_dir=final_cache_dir,
@@ -65,19 +74,21 @@ def setup_paths(cache_root=None, data_root=None) -> AppPaths:
         wotd_list=os.path.join(final_data_dir, "wotd.json"),
         correct_list=os.path.join(final_data_dir, "correct.json"),
         incorrect_list=os.path.join(final_data_dir, "incorrect.json"),
-        token_list=os.path.join(final_data_dir, "tokens.json")
+        token_list=os.path.join(final_data_dir, "tokens.json"),
+        source_dir=final_source_dir
     )
 
 class APIv1:
     app: FastAPI
     router: APIRouter
     version: str = "v1"
-    words: list[dict]
-    wotd: dict # List of words that have been selected
-    correct: list[dict]  # Words that have been correctly learned so far
-    incorrect: list[dict] # Words that have been incorrectly learned
+    words: dict
+    wotd: dict
+    correct: dict  # Words that have been correctly learned so far
+    incorrect: dict # Words that have been incorrectly learned
     level: int
-    tokens = list[str]
+    tokens: list[str]
+    sources: list[str] # Sources found in the "sources" directory
 
     def __init__(self, app: FastAPI, paths: AppPaths, level: int = 5) -> None:
         self.app = app
@@ -87,9 +98,9 @@ class APIv1:
 
         self.tokens = []
         self.wotd = {}
-        self.words = []
-        self.correct = []
-        self.incorrect = []
+        self.words = {}
+        self.correct = {}
+        self.incorrect = {}
 
         if not self.level:
             level_msg = "all levels"
@@ -103,15 +114,15 @@ class APIv1:
         # Fetch the dictionary for the given level if it doesn't exist
         if not os.path.exists(self.paths.dictionary):
             logger.info(f"No dictionary file found, fetching dictionary for {level_msg}")
-            self.words = japanese.get_words(self.level)
-            if self.words:
+            self.words['default'] = japanese.get_words(self.level)
+            if self.words['default']:
                 logger.debug(f"Writing dictionary to {self.paths.dictionary}")
                 with open(self.paths.dictionary, "wt") as f:
-                    json.dump(self.words, f)
+                    json.dump(self.words['default'], f)
         else:
             logger.debug(f"Reading dictionary from {self.paths.dictionary}")
             with open(self.paths.dictionary, "rt") as f:
-                self.words = json.load(f)
+                self.words['default'] = json.load(f)
 
         if os.path.exists(self.paths.wotd_list):
             logger.debug(f"Loading word of the day list from {self.paths.wotd_list}")
@@ -126,7 +137,40 @@ class APIv1:
         if os.path.exists(self.paths.incorrect_list):
             logger.debug(f"Loading incorrect list from {self.paths.incorrect_list}")
             with open(self.paths.incorrect_list, "rt") as f:
-                self.incorrect = json.load(f)
+                self.incorrect  = json.load(f)
+
+        # Some upgrade checks
+        if "default" not in self.wotd:
+            logger.warning("Old word of the day list detected. Upgrading...")
+            wotd = copy.deepcopy(self.wotd)
+            del self.wotd
+            self.wotd = {"default": wotd}
+            self.save_list(self.paths.wotd_list, self.wotd)
+
+        if "default" not in self.correct:
+            logger.warning("Old correct list detected. Upgrading...")
+            correct = copy.deepcopy(self.correct)
+            del self.correct
+            self.correct = {"default": correct}
+            self.save_list(self.paths.correct_list, self.correct)
+
+        if "default" not in self.incorrect:
+            logger.warning("Old incorrect list detected. Upgrading...")
+            incorrect = copy.deepcopy(self.incorrect)
+            del self.incorrect
+            self.incorrect = {"default": incorrect}
+            self.save_list(self.paths.incorrect_list, self.incorrect)
+
+        self.correct.setdefault('default', [])
+        self.incorrect.setdefault('default', [])
+        self.wotd.setdefault('default', {})
+
+        self.sources = get_sources(self.paths.source_dir)
+        self.load_sources()
+
+        self.router.add_api_route("/word/sources", self.get_sources, methods=["GET"],
+                                  dependencies=[Depends(self.verify_token)],
+                                  description="Get a list of available sources for the word of the day")
 
         self.router.add_api_route("/word/wotd", self.get_wotd, methods=["GET"],
                                   dependencies=[Depends(self.verify_token)],
@@ -143,18 +187,47 @@ class APIv1:
 
         self.app.include_router(self.router, prefix=f"/api/{self.version}/japanese")
 
+    def load_sources(self):
+        for path in self.sources:
+            fname = os.path.join(self.paths.source_dir, f"{path}.json")
+            if not os.path.exists(fname): continue
+            logger.debug(f"Loading source {path}")
+            with open(fname, "rt") as f:
+                try:
+                    # Support commented JSON files by simply removing them
+                    # This assumes that the comment is the ONLY thing on the line
+                    clean_lines = [
+                        line for line in f
+                        if line.strip() and not line.strip().startswith("//")
+                    ]
+                    self.words[path] = json.loads("".join(clean_lines))
+                except json.JSONDecodeError:
+                    logger.error(f"Failed to load source {path}: Invalid JSON")
+                    continue  # Skip this source but keep the API running
+                self.correct.setdefault(path, [])
+                self.incorrect.setdefault(path, [])
+                self.wotd.setdefault(path, {})
+
     def save_list(self, path, data):
         with open(path, "wt") as f:
             json.dump(data, f)
 
-    def get_wotd(self) -> dict:
+    def get_sources(self):
+        return self.sources
+
+    def get_wotd(self, source: str | None = Query(None, description="The name of the source to load the word from")) -> dict:
         now = datetime.now()
         year = str(now.year)
         month = str(now.month)
         day = str(now.day)
 
+        if source is None or source not in self.sources:
+            source = "default"
+
+        source_data = self.wotd.setdefault(source, {})
+
         # Initializes the year and month entries if not set already
-        month_data = self.wotd.setdefault(year, {}).setdefault(month, {})
+        month_data = source_data.setdefault(year, {}).setdefault(month, {})
 
         # If there's already an entry, just return it
         if day in month_data and month_data[day]:
@@ -162,11 +235,18 @@ class APIv1:
 
         # Get a list of used words for the month
         used_words = {entry['word'] for d, entry in month_data.items() if entry}
-        candidates = [w for w in self.words if w['word'] not in used_words]
+        candidates = [w for w in self.words[source] if w['word'] not in used_words]
 
         # Use all words if there were none available for whatever reason
         if not candidates:
-            candidates = self.words
+            candidates = self.words[source]
+
+        if not candidates:
+            # There are no available words in the source
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"The source {source} contains no words!",
+            )
 
         # Select the random word and save it
         selected_word = random.choice(candidates)
@@ -175,14 +255,17 @@ class APIv1:
 
         return selected_word
 
-    def set_correct(self, request: Request, response: Response) -> list[dict] | None:
+    def set_correct(self, request: Request, response: Response, source: str | None = Query(None, description="The name of the source to load the word from")) -> list[dict] | None:
+        if source is None or source not in self.sources:
+            source = "default"
+
         if request.method == "GET":
-            return self.correct
+            return self.correct[source]
 
         elif request.method == "PUT":
-            word = self.get_wotd()
-            if not any(w['word'] == word['word'] for w in self.correct):
-                self.correct.append(word)
+            word = self.get_wotd(source=source)
+            if not any(w['word'] == word['word'] for w in self.correct[source]):
+                self.correct[source].append(word)
                 self.save_list(self.paths.correct_list, self.correct)
                 response.status_code = status.HTTP_204_NO_CONTENT
 
@@ -196,14 +279,17 @@ class APIv1:
             detail="Method Not Allowed",
         )
 
-    def set_incorrect(self, request: Request, response: Response) -> list[dict] | None:
+    def set_incorrect(self, request: Request, response: Response, source: str | None = Query(None, description="The name of the source to load the word from")) -> list[dict] | None:
+        if source is None or source not in self.sources:
+            source = "default"
+
         if request.method == "GET":
-            return self.incorrect
+            return self.incorrect[source]
 
         elif request.method == "PUT":
-            word = self.get_wotd()
-            if not any(w['word'] == word['word'] for w in self.incorrect):
-                self.incorrect.append(word)
+            word = self.get_wotd(source=source)
+            if not any(w['word'] == word['word'] for w in self.incorrect[source]):
+                self.incorrect[source].append(word)
                 self.save_list(self.paths.incorrect_list, self.incorrect)
                 response.status_code = status.HTTP_204_NO_CONTENT
 
