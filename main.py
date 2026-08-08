@@ -89,6 +89,7 @@ class APIv1:
     level: int
     tokens: list[str]
     sources: list[str] # Sources found in the "sources" directory
+    api_path: str
 
     def __init__(self, app: FastAPI, paths: AppPaths, level: int = 5) -> None:
         self.app = app
@@ -101,6 +102,12 @@ class APIv1:
         self.words = {}
         self.correct = {}
         self.incorrect = {}
+
+        self.api_path = f"/api/{self.version}/japanese"
+
+        self.app.openapi_url = f"{self.api_path}/openapi.json"
+        self.app.openapi_schema = None
+        self.app.setup()
 
         if not self.level:
             level_msg = "all levels"
@@ -185,7 +192,7 @@ class APIv1:
                                   description="Get a list of incorrect words via GET, or set the current word as incorrect via PUT")
 
 
-        self.app.include_router(self.router, prefix=f"/api/{self.version}/japanese")
+        self.app.include_router(self.router, prefix=self.api_path)
 
     def load_sources(self):
         for path in self.sources:
